@@ -1,79 +1,51 @@
-import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { editImage, GatewayError } from "npm:@lovable.dev/ai-gateway@0.1.21";
+import type {} from "../_shared/ai-gateway/models.d.ts";
+import { z } from "npm:zod@3";
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+const Body = z.object({ image_base64: z.string().min(20).max(20_000_000) });
 
-serve(async (req) => {
-  if (req.method === 'OPTIONS') {
-    return new Response(null, { headers: corsHeaders });
-  }
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
   try {
-    const REMOVE_BG_API_KEY = Deno.env.get('REMOVE_BG_API_KEY');
-    if (!REMOVE_BG_API_KEY) {
-      return new Response(JSON.stringify({ error: 'REMOVE_BG_API_KEY not configured' }), {
-        status: 500,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
-    }
+    const parsed = Body.safeParse(await req.json());
+    if (!parsed.success) return json({ error: parsed.error.flatten().fieldErrors }, 400);
 
-    const { image_base64 } = await req.json();
-    if (!image_base64) {
-      return new Response(JSON.stringify({ error: 'image_base64 is required' }), {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
-    }
+    const m = parsed.data.image_base64.match(/^data:(image\/[^;]+);base64,/);
+    const mime = m?.[1] ?? "image/png";
+    const raw = parsed.data.image_base64.replace(/^data:image\/[^;]+;base64,/, "");
+    const bin = atob(raw);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
 
-    // Extract raw base64 (remove data:image/...;base64, prefix)
-    const base64Data = image_base64.replace(/^data:image\/[^;]+;base64,/, '');
-
-    const formData = new FormData();
-    // Convert base64 to blob
-    const binaryStr = atob(base64Data);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], { type: 'image/png' });
-    formData.append('image_file', blob, 'image.png');
-    formData.append('size', 'auto');
-
-    const response = await fetch('https://api.remove.bg/v1.0/removebg', {
-      method: 'POST',
-      headers: {
-        'X-Api-Key': REMOVE_BG_API_KEY,
-      },
-      body: formData,
+    const result = await editImage({
+      model: "openai/gpt-image-2.5-sunburst",
+      image: new Blob([bytes], { type: mime }),
+      prompt:
+        "Remove the background completely, leaving only the person (subject) with a fully transparent background. Keep the person exactly as they are: same face, hair, clothes, pose, colors and framing. Do not add, alter or stylize anything.",
+      background: "transparent",
+      output_format: "png",
+      size: "auto",
+      quality: "medium",
     });
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      return new Response(JSON.stringify({ error: `remove.bg API error [${response.status}]: ${errorText}` }), {
-        status: response.status,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
-    }
-
-    const resultBuffer = await response.arrayBuffer();
-    const resultBytes = new Uint8Array(resultBuffer);
-    let binary = '';
-    for (let i = 0; i < resultBytes.length; i++) {
-      binary += String.fromCharCode(resultBytes[i]);
-    }
-    const resultBase64 = btoa(binary);
-
-    return new Response(JSON.stringify({ result: `data:image/png;base64,${resultBase64}` }), {
-      status: 200,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
+    const b64 = result.data?.[0]?.b64_json;
+    if (!b64) return json({ error: "Nenhuma imagem retornada" }, 502);
+    return json({ result: `data:image/png;base64,${b64}` });
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Unknown error';
-    return new Response(JSON.stringify({ error: msg }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
+    if (error instanceof GatewayError) {
+      console.error("gateway error", error.code, error.httpStatus, error.message);
+      const status = error.httpStatus === 402 ? 402 : error.httpStatus === 429 ? 429 : 500;
+      return json({ error: error.message }, status);
+    }
+    console.error(error);
+    return json({ error: error instanceof Error ? error.message : "Unknown error" }, 500);
   }
 });
